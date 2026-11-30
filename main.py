@@ -26,11 +26,20 @@ additive and scale-free):
      or active span < 14 days -> insufficient_data.
   4. Equal-count time bins (robust medians) give the baseline, the peak,
      the largest adjacent-bin jump and the end level.  A spike is a peak
-     that recovers; a gradual end-to-end rise is sustained_rise; a sharp
+     that recovers (the binned peak has a recurring-level guard: two
+     non-adjacent bins at half the peak height mean the high level
+     recurs); a gradual end-to-end rise is sustained_rise; a sharp
      jump that then stays flat is step_stable; otherwise no_change.
+     Step vs rise is decided by the early climb and by the tail: a line
+     fitted to the last half of the post-onset span must still be
+     climbing for a rise, so a ramp-step reads flat there.
   5. Onset is refined by a half-height crossing of a 3-point median
      smoothed series, requiring the departure to stay elevated afterwards
      (kills restart transients) and to meet the confirmation counts.
+     For a gradual rise the segmented fit is chosen over the crossing
+     when the local rise between the kink and the crossing reaches
+     0.15 of the departure scale (a two-stage rise climbs only ~0.2
+     of its total there) and the kink genuinely rises.
   6. Rule C: a departure seen only in the last 2-5 elevated readings,
      less than 7 days before the end, is insufficient_data.
 
@@ -545,7 +554,15 @@ def classify(t_all, v_all):
         # sustained: one contiguous run of >=3 readings at >= half
         # height spanning >=2 days (scattered highs do not count)
         half_peak = base + 0.5 * peak_elev
-        if _has_elevated_run(tc, yc, half_peak):
+        # A recurring operating level is not a spike: if two
+        # non-adjacent bins both reach half the peak height, the high
+        # level comes back later in the series.  A true spike's high
+        # bins are one contiguous block, so this only blocks levels
+        # that recur after dipping back down.
+        half_bin = base + 0.5 * peak_elev
+        high_bins = [j for j, m in enumerate(meds) if m >= half_bin]
+        recurring = any(b - a >= 2 for a, b in zip(high_bins, high_bins[1:]))
+        if _has_elevated_run(tc, yc, half_peak) and not recurring:
             is_spike = True
     if not is_spike and (peak_sm - base) >= spike_sig:
         # a spike the bins diluted: the smoothed peak is clear, the end
@@ -653,13 +670,18 @@ def classify(t_all, v_all):
         rise_scale = max(total, peak_elev)
         t1 = tc[cross_first] if cross_first is not None \
             and 0 < cross_first < len(tc) else cross_onset
-        # The bar is 0.30 of the departure scale, not 0.15: a genuine
-        # rise climbs ~half its total between the kink and the
-        # half-height crossing, while a noise uptrend in an otherwise
-        # flat pre-step window only manages ~0.15-0.20 of it (a step's
-        # jump sits at the crossing and is excluded from the window).
+        # The bar is 0.15 of the departure scale: a two-stage rise
+        # climbs only ~0.2 of its total between the kink (stage 1)
+        # and the half-height crossing (stage 2), and an accelerating
+        # rise climbs slowly at first, so a 0.30 bar rejects kinks
+        # that sit right on the true onset.  The _kink_rises test
+        # below is the guard that keeps a noise uptrend in an
+        # otherwise flat pre-step window from passing: its post-kink
+        # fortnight barely rises, while a genuine rise already
+        # climbs there (a step's jump sits at the crossing and is
+        # excluded from the window).
         if _local_rise(tc, yc, fit_onset, t1) \
-                >= max(0.04, 0.30 * rise_scale) \
+                >= max(0.04, 0.15 * rise_scale) \
                 and _kink_rises(tc, yc, fit_onset, se_bin):
             fit_chosen = True
     if fit_chosen:
@@ -775,15 +797,18 @@ def classify(t_all, v_all):
         # it settled on a plateau?  The old first-vs-last-quarter test
         # counted the transition itself as a rise, so a finite ramp
         # (rising, then flat) read as a sustained rise.  Fit a line to
-        # the readings in the last quarter of the post-onset TIME span
+        # the readings in the last HALF of the post-onset TIME span
         # instead -- both past any finite ramp, so a ramp-step reads
         # flat there while a rise (even a slowing one) still climbs.
+        # The half-span window also averages a weekly cycle out far
+        # better than a quarter-span one, so a step's plateau no
+        # longer shows a spurious tail slope from one cycle crest.
         # Count-based windows misalign when sampling is uneven or floor
         # readings thin the series, and three bin medians a side are
         # too noisy (they wandered by 0.06 dex on a flat plateau).
         post_t = [tc[i] for i in post_idx]
         post_y = [yc[i] for i in post_idx]
-        t_lo = onset + 0.75 * (tc[-1] - onset)
+        t_lo = onset + 0.50 * (tc[-1] - onset)
         tail = [(tt, yy) for tt, yy in zip(post_t, post_y) if tt >= t_lo]
         tail_rise = 0.0
         if len(tail) >= 4 and tail[-1][0] - tail[0][0] >= 5.0:

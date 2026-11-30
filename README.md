@@ -35,14 +35,20 @@ additive and scale-free:
    and end level. A peak that recovers is `spike_recovery` (a short spike
    the bins dilute is also caught by a 3-point median smoothed peak, with
    a one-off guard: an elevation that recurs elsewhere at a comparable
-   height is a cycle or a recurring operating level, not a spike); a
+   height is a cycle or a recurring operating level, not a spike; the
+   binned peak has the same guard at bin level — two non-adjacent bins
+   reaching half the peak height means the high level recurs); a
    gradual end-to-end rise is `sustained_rise`; a sharp jump that then
    stays flat is `step_stable`; otherwise `no_change`. Step vs rise is
    decided by the early climb — how much of the departure is already
    there a fortnight after the onset (a step has reached its plateau, a
    rise is still climbing) — not by the bin jump, which a jump split
    across two bins understates and a rise concentrated in few bins
-   overstates. A level already reached before the onset is a recurring
+   overstates — and by the tail: a line fitted to the readings in the
+   last half of the post-onset span must still be climbing for a rise,
+   so a ramp-step reads flat there while a rise (even a slowing one)
+   still climbs, and the longer window averages a weekly cycle out.
+   A level already reached before the onset is a recurring
    operating level, not a new change.
 5. **Onset** — a half-height crossing of a 3-point median smoothed
    series, requiring the level to stay up afterwards (kills restart
@@ -55,6 +61,10 @@ additive and scale-free:
    local least-squares rise, which stays right for a two-stage rise
    (whose global fit slope is diluted by the plateau) and stays ~0 when
    the interval is flat (a steep rise whose kink wandered early). The
+   acceptance bar is 0.15 of the departure scale: a two-stage rise
+   climbs only ~0.2 of its total between the kink and the crossing, so
+   a 0.30 bar rejects kinks that sit right on the true onset, while the
+   kink-rises test still guards the flat pre-step window. The
    post-onset level is measured gap-aware: a fortnight cut short by a
    long inactive gap falls back to the next 7 readings, so the level
    measured is the departure, not the tiny pre-gap rise.
@@ -85,6 +95,13 @@ matching `*.out` file (`{"label": ..., "onset_time": ...}`).
   long gaps, correlated noise): set A 137/200 vs v1 115/200, fresh
   set B (never used for tuning) 141/200 vs v1 115/200. Determinism:
   two full passes over 200 cases byte-identical.
+- v3 vs v2 on fresh 200-case synthetic sets (same generator, new
+  seeds, never used for tuning): set C 144/200 vs v2 142/200, set D
+  134/200 vs 130/200, set E 150/200 vs 144/200, set F 142/200 vs
+  141/200, and v2's fresh set B 142/200 vs 141/200. Weakest label
+  remains sustained_rise onset on back-loaded (accelerating /
+  two-stage) rises, where the early rise sits below the noise floor
+  before a long inactive gap.
 
 ---
 
