@@ -67,7 +67,15 @@ additive and scale-free:
    kink-rises test still guards the flat pre-step window. The
    post-onset level is measured gap-aware: a fortnight cut short by a
    long inactive gap falls back to the next 7 readings, so the level
-   measured is the departure, not the tiny pre-gap rise.
+   measured is the departure, not the tiny pre-gap rise. A convex
+   second model (flat, then quadratic in log space, continuous at the
+   break) is fitted alongside the linear one by the same O(n)
+   prefix-sum scan (u^3, u^4, u^2*y sums); it is chosen only when it
+   beats the linear fit clearly (SSE < 0.85x) and its kink passes the
+   kink-rises test — it matches an accelerating rise's true shape
+   (f=u^2), so its kink lands near the true onset where the linear
+   kink sits late, while for linear/slowing rises the SSE gate keeps
+   the linear fit and for steps neither model fits a jump.
 6. **Rule C** — a departure seen only in the last 2–5 elevated readings,
    under 7 days before the end, is `insufficient_data`.
 
@@ -95,13 +103,26 @@ matching `*.out` file (`{"label": ..., "onset_time": ...}`).
   long gaps, correlated noise): set A 137/200 vs v1 115/200, fresh
   set B (never used for tuning) 141/200 vs v1 115/200. Determinism:
   two full passes over 200 cases byte-identical.
-- v3 vs v2 on fresh 200-case synthetic sets (same generator, new
-  seeds, never used for tuning): set C 144/200 vs v2 142/200, set D
-  134/200 vs 130/200, set E 150/200 vs 144/200, set F 142/200 vs
-  141/200, and v2's fresh set B 142/200 vs 141/200. Weakest label
-  remains sustained_rise onset on back-loaded (accelerating /
-  two-stage) rises, where the early rise sits below the noise floor
-  before a long inactive gap.
+- v4 vs v3 on fresh 200-case synthetic sets (same generator, new
+  seeds, never used for tuning): set B 142/200 (unchanged), set C
+  144/200 (unchanged), set D 136/200 vs 134/200 (+2, both
+  accelerating rises fixed by the convex fit), set E 150/200
+  (unchanged), set F 142/200 (unchanged); a further fresh set G
+  (seed 707) 142/200, unchanged. Zero regressions on any set or
+  label; determinism: two full passes over 200 cases byte-identical;
+  runtime ~0.001 s/case.
+- v4 also tested, and REJECTED, an unbounded "low crossing wins on
+  disagreement" onset pull-back: as designed it helped 1 case and
+  hurt 10 (a noise uptrend crosses the +0.04 dex low threshold 30-80
+  days before the real change and still passes the steady-climb
+  guard, because the genuine rise later in the stretch supplies the
+  climb); with a first-half-climb guard and fit-chosen-only scoping
+  it fired on 0 of 1400 measured cases, so it was removed — v4 ships
+  the convex fit only. The step-to-rise tail-split lever was not
+  attempted either: diagnostics show ramp steps mislabel via the
+  early-climb branch (ramp longer than the fortnight window), not via
+  the tail window, so splitting the tail targets the wrong mechanism.
+  Weakest label remains sustained_rise onset on back-loaded rises.
 
 ---
 

@@ -306,7 +306,7 @@ def _find_crossing(t, y, sm, half, allow_gap=7.0):
     return None, None
 
 
-def _fit_rise_onset(t, y):
+def _fit_rise_onset(t, y, se=0.0):
     """Onset of a gradual rise by a segmented fit (constant, then linear
     in log space, continuous at the break), by least squares over every
     admissible break via prefix sums (O(n)).
@@ -315,6 +315,17 @@ def _fit_rise_onset(t, y):
     of a two-stage rise; the fitted break extrapolates the rising line
     back to the baseline.  Returns (break time, slope, constant level),
     or None when no break with a real fitted rise qualifies.
+
+    Convex second model: for an accelerating rise (f=u^2) the linear
+    break sits late (the SSE-optimal flat-then-linear break lands at
+    u~0.3-0.5 of the post-onset span). A flat-then-quadratic model
+    y = c + a*(u-k)^2 matches that truth, so its kink lands near the
+    true onset. It is chosen only when it beats the linear fit clearly
+    (SSE < 0.85x) AND its kink passes _kink_rises: for linear/slowing
+    rises the SSE gate keeps the linear fit, and for steps neither
+    model fits a jump, so the kink stays at the jump either way.
+    Both models have two free parameters, so the 0.85 bar is a real
+    fit advantage, not an overfitting artifact.
     """
     n = len(t)
     if n < MIN_PRE_COUNT + MIN_POST_COUNT:
@@ -325,18 +336,31 @@ def _fit_rise_onset(t, y):
     ptt = [0.0] * (n + 1)
     pty = [0.0] * (n + 1)
     pyy = [0.0] * (n + 1)
+    pu3 = [0.0] * (n + 1)
+    pu4 = [0.0] * (n + 1)
+    pu2y = [0.0] * (n + 1)
     for i in range(n):
-        pt[i + 1] = pt[i] + u[i]
+        ui = u[i]
+        u2 = ui * ui
+        pt[i + 1] = pt[i] + ui
         py[i + 1] = py[i] + y[i]
-        ptt[i + 1] = ptt[i] + u[i] * u[i]
-        pty[i + 1] = pty[i] + u[i] * y[i]
+        ptt[i + 1] = ptt[i] + u2
+        pty[i + 1] = pty[i] + ui * y[i]
         pyy[i + 1] = pyy[i] + y[i] * y[i]
+        pu3[i + 1] = pu3[i] + u2 * ui
+        pu4[i + 1] = pu4[i] + u2 * u2
+        pu2y[i + 1] = pu2y[i] + u2 * y[i]
     total_y = py[n]
     total_yy = pyy[n]
+    flat_sse = total_yy - total_y * total_y / n
     best_i = None
     best_sse = None
     best_slope = 0.0
     best_c = 0.0
+    best_i_q = None
+    best_sse_q = None
+    best_a_q = 0.0
+    best_c_q = 0.0
     for i in range(MIN_PRE_COUNT, n - MIN_POST_COUNT + 1):
         if t[i - 1] - t[0] < MIN_PRE_SPAN:
             continue
@@ -357,7 +381,7 @@ def _fit_rise_onset(t, y):
         c = (total_y * sww - sw * swy) / det
         s = (n * swy - sw * total_y) / det
         if s < 0.0:
-            sse = total_yy - total_y * total_y / n
+            sse = flat_sse
             s = 0.0
             c = total_y / n
         else:
@@ -369,10 +393,52 @@ def _fit_rise_onset(t, y):
             best_i = i
             best_slope = s
             best_c = c
+        # --- convex (quadratic) second model: y = c + a*(u-ui)^2, u >= ui
+        # w = max(0, u-ui); the regression is linear in [1, w^2], so its
+        # normal-equation sums come from the same prefix sums (plus u^3,
+        # u^4, u^2*y): Sw2, Sw4, Sw2y are the post-break sums of w^2,
+        # w^4, w^2*y, expanded in ui.
+        su3 = pu3[n] - pu3[i]
+        su4 = pu4[n] - pu4[i]
+        su2y = pu2y[n] - pu2y[i]
+        ui2 = ui * ui
+        sw2 = suu2 - 2.0 * ui * su2 + n2 * ui2
+        sw4 = su4 - 4.0 * ui * su3 + 6.0 * ui2 * suu2 \
+            - 4.0 * ui2 * ui * su2 + n2 * ui2 * ui2
+        sw2y = su2y - 2.0 * ui * suy2 + ui2 * sy2
+        det_q = n * sw4 - sw2 * sw2
+        if det_q <= 1e-12:
+            continue
+        a_q = (n * sw2y - sw2 * total_y) / det_q
+        c_q = (total_y * sw4 - sw2 * sw2y) / det_q
+        if a_q < 0.0:
+            sse_q = flat_sse
+            a_q = 0.0
+            c_q = total_y / n
+        else:
+            sse_q = total_yy - c_q * total_y - a_q * sw2y
+        if sse_q < 0.0:
+            sse_q = 0.0
+        if best_sse_q is None or sse_q < best_sse_q:
+            best_sse_q = sse_q
+            best_i_q = i
+            best_a_q = a_q
+            best_c_q = c_q
     if best_i is None:
         return None
     if best_slope * (t[-1] - t[best_i]) < 0.08:
         return None
+    # The convex model wins only on a clear SSE advantage with a kink
+    # that genuinely rises (the same _kink_rises guard the linear kink
+    # faces downstream, applied here so a noise-driven early quad kink
+    # cannot smuggle itself in as the fit). The returned slope is the
+    # quad's mean slope over the post-kink span (only fit_res[0], the
+    # break time, is used downstream).
+    if best_i_q is not None and best_a_q > 0.0 \
+            and best_a_q * (t[-1] - t[best_i_q]) ** 2 >= 0.08 \
+            and best_sse_q < 0.85 * best_sse \
+            and _kink_rises(t, y, t[best_i_q], se):
+        return t[best_i_q], best_a_q * (t[-1] - t[best_i_q]), best_c_q
     return t[best_i], best_slope, best_c
 
 
@@ -640,7 +706,7 @@ def classify(t_all, v_all):
     # beats-baseline test, so an abrupt step (kink ~= crossing, fit
     # rise ~= 0) is unaffected.
     rise_like = (not is_spike and total >= RISE_MIN_DEX)
-    fit_res = _fit_rise_onset(tc, yc) if rise_like else None
+    fit_res = _fit_rise_onset(tc, yc, se_bin) if rise_like else None
     fit_onset = fit_res[0] if fit_res is not None else None
     half = base + max(0.5 * (post_level - base), HALF_MIN_DEX)
     cross_onset, cross_first = _find_crossing(tc, yc, sm, half, allow_gap)
