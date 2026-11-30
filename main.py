@@ -105,12 +105,15 @@ def detect_floor(times, active_y, values):
         return floor
     order = sorted(range(n), key=lambda i: active_y[i])
     ys = [active_y[i] for i in order]
-    med_y = ys[n // 2]
-    # gaps below the median of the log-values, largest first
+    # gaps in the sorted log-values, largest first.  The split is searched
+    # over ALL gaps, not only those below the median: when the machine is
+    # mostly inactive the floor readings are the majority, the median sits
+    # inside the floor cluster, and a median-restricted search never finds
+    # the floor/active split at all (rule A/B cases then read as a change).
+    # The absolute-size guard (low cluster tiny) is what keeps a genuine
+    # low baseline of a step from being split off as floor.
     gaps = []
     for k in range(n - 1):
-        if ys[k] >= med_y:
-            break
         gaps.append((ys[k + 1] - ys[k], k))
     gaps.sort(reverse=True)
     for gap, k in gaps:
@@ -229,6 +232,26 @@ def _sustained_after(t, y, i, half, t0, allow_gap=7.0):
     return False
 
 
+def _elevated_runs(t, y, level, min_n=3, min_span=2.0):
+    """All contiguous runs of >=min_n readings >= level spanning
+    >=min_span days.  Returns a list of (t_start, t_end, n)."""
+    runs = []
+    run_n = 0
+    run_t0 = 0.0
+    for i in range(len(t)):
+        if y[i] >= level:
+            if run_n == 0:
+                run_t0 = t[i]
+            run_n += 1
+        else:
+            if run_n >= min_n and t[i - 1] - run_t0 >= min_span:
+                runs.append((run_t0, t[i - 1], run_n))
+            run_n = 0
+    if run_n >= min_n and t[-1] - run_t0 >= min_span:
+        runs.append((run_t0, t[-1], run_n))
+    return runs
+
+
 def _has_elevated_run(t, y, half, min_n=3, min_span=2.0):
     """Is there one contiguous run of >=min_n readings >= half spanning
     >=min_span days?  Scattered high readings anywhere in the series do
@@ -281,8 +304,8 @@ def _fit_rise_onset(t, y):
 
     A level crossing fires late on a slow rise and at the second stage
     of a two-stage rise; the fitted break extrapolates the rising line
-    back to the baseline.  Returns the break time, or None when no break
-    with a real fitted rise qualifies.
+    back to the baseline.  Returns (break time, slope, constant level),
+    or None when no break with a real fitted rise qualifies.
     """
     n = len(t)
     if n < MIN_PRE_COUNT + MIN_POST_COUNT:
@@ -304,6 +327,7 @@ def _fit_rise_onset(t, y):
     best_i = None
     best_sse = None
     best_slope = 0.0
+    best_c = 0.0
     for i in range(MIN_PRE_COUNT, n - MIN_POST_COUNT + 1):
         if t[i - 1] - t[0] < MIN_PRE_SPAN:
             continue
@@ -326,6 +350,7 @@ def _fit_rise_onset(t, y):
         if s < 0.0:
             sse = total_yy - total_y * total_y / n
             s = 0.0
+            c = total_y / n
         else:
             sse = total_yy - c * total_y - s * swy
         if sse < 0.0:
@@ -334,11 +359,69 @@ def _fit_rise_onset(t, y):
             best_sse = sse
             best_i = i
             best_slope = s
+            best_c = c
     if best_i is None:
         return None
     if best_slope * (t[-1] - t[best_i]) < 0.08:
         return None
-    return t[best_i]
+    return t[best_i], best_slope, best_c
+
+
+def _kink_rises(t, y, kink, se):
+    """Does the level genuinely rise across a fitted kink?
+
+    The segmented fit's kink is ill-determined for a slow rise (its SSE
+    landscape is nearly flat in the break position), so a noise-driven
+    kink far before the true onset must be rejected: the median level in
+    the 14 days after the kink has to exceed the 14 days before it by a
+    clear margin.  A true kink of a slow rise still passes, because the
+    post-kink window already climbs.
+    """
+    pre = [y[i] for i in range(len(t)) if kink - 14.0 <= t[i] < kink]
+    post = [y[i] for i in range(len(t)) if kink <= t[i] <= kink + 14.0]
+    if len(pre) < 3 or len(post) < 3:
+        return False
+    return median(post) - median(pre) >= max(0.03, 2.0 * se)
+
+
+def _local_rise(t, y, t0, t1):
+    """How much the level actually rose between t0 and t1: the
+    least-squares slope of the readings in [t0, t1) times the interval
+    length.  The interval is half-open on purpose: when t1 is a level
+    crossing, the reading that first reaches the level is excluded,
+    so an abrupt step (flat, then a jump AT the crossing) does not
+    inflate the slope — its window is all flat, and the local rise
+    is ~0.  Unlike the segmented fit's global slope, this is the
+    local climb, so it stays right for a two-stage rise (whose global
+    fit slope is diluted by the plateau) and stays ~0 when the
+    interval is flat (a steep rise whose fitted kink sits early, in
+    still-flat readings)."""
+    xs = [t[i] for i in range(len(t)) if t0 <= t[i] < t1]
+    ys = [y[i] for i in range(len(t)) if t0 <= t[i] < t1]
+    if len(xs) < 4 or xs[-1] - xs[0] < 3.0:
+        return 0.0
+    n = len(xs)
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx <= 0:
+        return 0.0
+    slope = sum((x - mx) * (yy - my) for x, yy in zip(xs, ys)) / sxx
+    return slope * (t1 - t0)
+
+
+def _low_onset_valid(t, y, low_onset, cross_onset, low, half):
+    """Is a low-threshold crossing a genuine departure, not a noise
+    bump or a cycle peak before the real change?
+
+    A ramp (or a slow rise) climbs steadily between the low crossing
+    and the half-height crossing, so the local rise across that
+    stretch covers at least half the low-to-half distance.  A cycle
+    peak or noise bump does the opposite: it is high first, then
+    dips, and the real rise only starts near the end of the stretch,
+    so the local rise across the whole stretch is small.
+    """
+    return _local_rise(t, y, low_onset, cross_onset) >= 0.5 * (half - low)
 
 
 def _rule_c_tail(tc, yc, ta, t_last_act, base, sigma):
@@ -429,6 +512,19 @@ def classify(t_all, v_all):
     jump_sig = max(STEP_MIN_DEX, 4.0 * se_bin)
     spike_sig = max(SPIKE_MIN_DEX, 4.0 * se_bin)
 
+    # 3-point median smoothed series.  A short spike barely moves a bin
+    # median, so the binned peak misses it; the smoothed series shows
+    # it clearly, and it is also what the onset crossing reads.
+    sm = []
+    for i in range(len(tc)):
+        lo = max(0, i - 1)
+        hi = min(len(tc), i + 2)
+        sm.append(median(yc[lo:hi]))
+    peak_sm = max(sm)
+    # end level from the last readings (not the binned endm, which a
+    # late spike itself can inflate)
+    end_level = _median_or(yc[-5:], endm)
+
     # --- first departure (bin level) -----------------------------------------
     depart = max(STEP_MIN_DEX, 3.0 * se_bin)
     tau_bin = None
@@ -437,7 +533,7 @@ def classify(t_all, v_all):
             tau_bin = j
             break
     if tau_bin is None and peak_elev < spike_sig and total < RISE_MIN_DEX \
-            and maxjump < jump_sig:
+            and maxjump < jump_sig and (peak_sm - base) < spike_sig:
         if _rule_c_tail(tc, yc, ta, t_last_act, base, sigma):
             return "insufficient_data", None
         return "no_change", None
@@ -451,6 +547,35 @@ def classify(t_all, v_all):
         half_peak = base + 0.5 * peak_elev
         if _has_elevated_run(tc, yc, half_peak):
             is_spike = True
+    if not is_spike and (peak_sm - base) >= spike_sig:
+        # a spike the bins diluted: the smoothed peak is clear, the end
+        # level is back near the baseline, and the elevation is one
+        # contiguous run (not scattered highs).  The residual bar is
+        # tighter than the binned one (0.35 of the peak): a step whose
+        # plateau sits well above the baseline is not a spike even if
+        # it overshot on the way up.  And the elevation must be a
+        # one-off: a weekly cycle or a recurring operating level peaks
+        # again elsewhere at a comparable height, and that is not a
+        # spike (the bins average cycles out, the smoothed series does
+        # not, so this guard is what keeps the smoothed peak honest).
+        half_sm = base + 0.5 * (peak_sm - base)
+        runs = _elevated_runs(tc, sm, half_sm)
+        peak_i = sm.index(peak_sm)
+        peak_run = None
+        for (a, b, nn) in runs:
+            if a <= tc[peak_i] <= b:
+                peak_run = (a, b)
+                break
+        other = False
+        if peak_run is not None:
+            hi70 = base + 0.7 * (peak_sm - base)
+            for (a, b, nn) in _elevated_runs(tc, sm, hi70):
+                if b < peak_run[0] - 7.0 or a > peak_run[1] + 7.0:
+                    other = True
+                    break
+        if peak_run is not None and not other \
+                and (end_level - base) <= max(0.05, 0.35 * (peak_sm - base)):
+            is_spike = True
 
     # --- onset refinement (half-height crossing) ------------------------------
     # early-post level from the readings around the first departing bin
@@ -463,18 +588,18 @@ def classify(t_all, v_all):
         post_window = yc[k:k + 7]
     post_level = _median_or(post_window, peak)
     if is_spike:
-        post_level = peak
-    if post_level - base < 0.02:
+        post_level = max(peak, peak_sm)
+    if post_level - base < 0.02 \
+            and endm - base < max(STEP_MIN_DEX, 3.0 * se_bin):
+        # both the early-post level and the end level are at the
+        # baseline: no departure at all.  The end-level condition
+        # matters across a long gap: the early-post window can sit
+        # entirely before the gap (flat), while the rise shows after
+        # it; a large end level means the departure is real.
         if _rule_c_tail(tc, yc, ta, t_last_act, base, sigma):
             return "insufficient_data", None
         return "no_change", None
 
-    # 3-point median smoothed series
-    sm = []
-    for i in range(len(tc)):
-        lo = max(0, i - 1)
-        hi = min(len(tc), i + 2)
-        sm.append(median(yc[lo:hi]))
 
     # The crossing threshold sits at least HALF_MIN_DEX above the base:
     # a recurring high operating level (a fraction of a dex above the
@@ -488,23 +613,54 @@ def classify(t_all, v_all):
     # early on an accelerating rise, where the crossing is exact: pick
     # the fit only when the level rose substantially between the kink
     # and the crossing (the rise really began at the kink).
-    sharp = maxjump >= 0.5 * max(total, peak_elev)
-    rise_like = (not is_spike and total >= RISE_MIN_DEX and not sharp)
-    fit_onset = _fit_rise_onset(tc, yc) if rise_like else None
+    sharp = maxjump >= 0.5 * total
+    # The segmented fit is computed whenever the total departure is
+    # rise-sized, even when the case looks sharp: an accelerating rise
+    # concentrates its departure in the last bins and looks like a
+    # jump, but its fit kink (+6 days) is far closer to the true onset
+    # than the half-height crossing (+22).  The fit is only USED if it
+    # passes the fit-line test, the kink-rises test and the
+    # beats-baseline test, so an abrupt step (kink ~= crossing, fit
+    # rise ~= 0) is unaffected.
+    rise_like = (not is_spike and total >= RISE_MIN_DEX)
+    fit_res = _fit_rise_onset(tc, yc) if rise_like else None
+    fit_onset = fit_res[0] if fit_res is not None else None
     half = base + max(0.5 * (post_level - base), HALF_MIN_DEX)
     cross_onset, cross_first = _find_crossing(tc, yc, sm, half, allow_gap)
     if cross_onset is None:
         half = base + 0.5 * (post_level - base)
         cross_onset, cross_first = _find_crossing(tc, yc, sm, half, allow_gap)
+    # A low-threshold crossing as well: a finite ramp (or a slow rise)
+    # reaches a quarter of its height well before the half-height point,
+    # so the half crossing fires mid-ramp, days after the transition
+    # began.  The low crossing is only used to refine an already
+    # confirmed onset (never to find one), and only when the stretch
+    # between the two crossings climbs steadily.
+    low = base + max(0.04, 2.5 * se_bin, 0.25 * (post_level - base))
+    low_onset, low_first = _find_crossing(tc, yc, sm, low, allow_gap)
     fit_chosen = False
-    if fit_onset is not None and cross_onset is not None:
-        a_vals = [yc[i] for i in range(len(tc))
-                  if fit_onset <= tc[i] <= fit_onset + 7.0]
-        b_vals = [yc[i] for i in range(len(tc))
-                  if cross_onset - 7.0 <= tc[i] <= cross_onset]
+    if fit_res is not None and cross_onset is not None:
+        # The kink and the crossing disagree about when the rise began.
+        # The readings in between decide, by their own local climb:
+        # for a slow linear rise they rise steadily from the kink, for
+        # a two-stage rise they rise in stage 1 even though the fit's
+        # global slope is diluted by the plateau, and for a steep rise
+        # whose kink wandered early they sit flat at the baseline (the
+        # rise only began at the crossing, whose onset is already
+        # exact).  The window ends at the crossing reading (excluded):
+        # an abrupt step's jump sits AT the crossing, and including it
+        # would inflate the slope of an otherwise flat window.
         rise_scale = max(total, peak_elev)
-        if len(a_vals) >= 2 and len(b_vals) >= 2 \
-                and median(b_vals) - median(a_vals) >= max(0.04, 0.15 * rise_scale):
+        t1 = tc[cross_first] if cross_first is not None \
+            and 0 < cross_first < len(tc) else cross_onset
+        # The bar is 0.30 of the departure scale, not 0.15: a genuine
+        # rise climbs ~half its total between the kink and the
+        # half-height crossing, while a noise uptrend in an otherwise
+        # flat pre-step window only manages ~0.15-0.20 of it (a step's
+        # jump sits at the crossing and is excluded from the window).
+        if _local_rise(tc, yc, fit_onset, t1) \
+                >= max(0.04, 0.30 * rise_scale) \
+                and _kink_rises(tc, yc, fit_onset, se_bin):
             fit_chosen = True
     if fit_chosen:
         onset = fit_onset
@@ -514,7 +670,7 @@ def classify(t_all, v_all):
             onset = tc[first_elev]
     elif cross_onset is not None:
         onset, first_elev = cross_onset, cross_first
-    elif fit_onset is not None:
+    elif fit_onset is not None and _kink_rises(tc, yc, fit_onset, se_bin):
         onset = fit_onset
         first_elev = bisect.bisect_left(tc, onset)
         if first_elev >= len(tc):
@@ -534,11 +690,19 @@ def classify(t_all, v_all):
         base_pre = median(pre_y)
         # measure the post-onset level from the fortnight after the
         # onset itself: the tau_approx window sits before a slow rise
-        # and would understate the departure
-        post2 = [yc[i] for i in range(len(tc))
-                 if onset <= tc[i] <= onset + 14.0]
-        post_level2 = _median_or(post2, post_level) \
-            if len(post2) >= 4 else post_level
+        # and would understate the departure.  If the fortnight is
+        # cut short by a long gap (its readings span < 7 days), the
+        # level it measures is the tiny pre-gap rise, not the
+        # departure: fall back to the next 7 readings after the onset,
+        # which reach past the gap.
+        post2_idx = [i for i in range(len(tc))
+                     if onset <= tc[i] <= onset + 14.0]
+        if len(post2_idx) >= 4 \
+                and tc[post2_idx[-1]] - onset >= 7.0:
+            post_level2 = median([yc[i] for i in post2_idx])
+        else:
+            k = bisect.bisect_left(tc, onset)
+            post_level2 = _median_or(yc[k:k + 7], post_level)
         # a fit-located slow rise is only slightly above its baseline
         # in the first fortnight, so the level check below (tuned for
         # steps) must not reject it: the fit itself validated the rise
@@ -568,23 +732,111 @@ def classify(t_all, v_all):
             return "insufficient_data", None
         return "no_change", None
 
+    # --- recurring-level guard ------------------------------------------------
+    # A level that was already reached before the onset is a recurring
+    # operating level (or a cycle peak), not a new change: if a
+    # substantial share of the readings in the second half of the
+    # pre-onset period already sat at/above the half-height of the
+    # departure, the "change" is not new.  Only the recent half counts:
+    # an early high regime that ended long before the onset (a return
+    # to an earlier high regime after a confirmed step) does not block
+    # the step.  A single short run (a restart transient) does not
+    # block either: the highs must be spread over at least two
+    # separate runs, or cover nearly half the recent pre-onset period.
+    if onset is not None and first_elev is not None:
+        # The departure's settled level, not the early-post level: the
+        # early-post window sits before a slow rise and would put the
+        # half-height inside the baseline noise (dev-1's post level is
+        # 0.09 dex above a base it underestimates, so half its pre-onset
+        # readings clear it).  The end level (plateau for a step, end
+        # of the rise, peak for a spike) is the level the change
+        # actually reaches.
+        ref_level = max(peak, peak_sm) if is_spike else endm
+        half_pre = base + 0.5 * (ref_level - base)
+        pre_idx = [i for i in range(len(tc)) if tc[i] < onset]
+        if len(pre_idx) >= 8:
+            recent = pre_idx[len(pre_idx) // 2:]
+            highs = [i for i in recent if yc[i] >= half_pre]
+            frac_high = len(highs) / len(recent)
+            runs_high = 0
+            prev = None
+            for i in highs:
+                if prev is None or tc[i] - tc[prev] > 3.0:
+                    runs_high += 1
+                prev = i
+            if frac_high >= 0.30 and (runs_high >= 2 or frac_high >= 0.45):
+                return "no_change", None
+
     # --- label ----------------------------------------------------------------
     if is_spike:
         label = "spike_recovery"
     else:
-        post = [yc[i] for i in post_idx]
-        # first/last quarters by reading count (time quarters go empty
-        # across a long inactive gap and then default wrongly)
-        kq = max(3, len(post) // 4)
-        post_rise = _median_or(post[-kq:], 0.0) - _median_or(post[:kq], 0.0)
-        if total >= RISE_MIN_DEX and (post_rise >= RISE_MIN_DEX or not sharp):
+        # Tail rise: does the level keep rising through the end, or has
+        # it settled on a plateau?  The old first-vs-last-quarter test
+        # counted the transition itself as a rise, so a finite ramp
+        # (rising, then flat) read as a sustained rise.  Fit a line to
+        # the readings in the last quarter of the post-onset TIME span
+        # instead -- both past any finite ramp, so a ramp-step reads
+        # flat there while a rise (even a slowing one) still climbs.
+        # Count-based windows misalign when sampling is uneven or floor
+        # readings thin the series, and three bin medians a side are
+        # too noisy (they wandered by 0.06 dex on a flat plateau).
+        post_t = [tc[i] for i in post_idx]
+        post_y = [yc[i] for i in post_idx]
+        t_lo = onset + 0.75 * (tc[-1] - onset)
+        tail = [(tt, yy) for tt, yy in zip(post_t, post_y) if tt >= t_lo]
+        tail_rise = 0.0
+        if len(tail) >= 4 and tail[-1][0] - tail[0][0] >= 5.0:
+            n_t = len(tail)
+            mt = sum(tt for tt, _ in tail) / n_t
+            my = sum(yy for _, yy in tail) / n_t
+            sxx = sum((tt - mt) ** 2 for tt, _ in tail)
+            sxy = sum((tt - mt) * (yy - my) for tt, yy in tail)
+            if sxx > 0:
+                tail_rise = (sxy / sxx) * (tail[-1][0] - tail[0][0])
+        tail_sig = max(0.05, 3.0 * se_bin)
+        # Early climb: how much of the departure is already there a
+        # fortnight after the onset?  A step (abrupt, or a ramp of at
+        # most ~15 days) has essentially reached its plateau by then;
+        # a rise is still climbing (a slowing rise is at ~0.6 of its
+        # total, a linear one at ~0.4, an accelerating one lower).
+        # This is the step-vs-rise test that bin jumps cannot give:
+        # a jump split across two bins understates the single-bin
+        # maxjump (so the step reads as a rise), while a rise
+        # concentrated in few bins overstates it (so the rise reads
+        # as a step).  The fortnight window is the same one used for
+        # the post-onset level, with the same gap fallback.
+        post2 = [yc[i] for i in range(len(tc))
+                 if onset <= tc[i] <= onset + 14.0]
+        if len(post2) < 4:
+            k = bisect.bisect_left(tc, onset)
+            post2 = yc[k:k + 7]
+        early = _median_or(post2, post_level) - base
+        early_frac = early / total if total > 0 else 0.0
+        if total >= RISE_MIN_DEX and tail_rise >= tail_sig:
             label = "sustained_rise"
-        elif maxjump >= jump_sig and sharp:
+        elif maxjump >= jump_sig and early_frac >= 0.7:
+            label = "step_stable"
+        elif total >= RISE_MIN_DEX and early_frac < 0.7:
+            label = "sustained_rise"
+        elif maxjump >= jump_sig:
             label = "step_stable"
         elif total >= RISE_MIN_DEX:
             label = "sustained_rise"
         else:
             label = "step_stable"
+
+    # --- onset refinement for ramps -----------------------------------------
+    # When the fit was not chosen, the onset is the half-height crossing,
+    # which fires mid-ramp for a finite ramp (and late for a slow rise).
+    # Pull it back to the low-threshold crossing when that crossing is
+    # close behind the half crossing and the stretch between them climbs
+    # steadily (a genuine departure, not a cycle peak or noise bump).
+    if not fit_chosen and low_onset is not None and cross_onset is not None \
+            and onset is not None and low_onset < onset \
+            and onset - low_onset <= 25.0 \
+            and _low_onset_valid(tc, yc, low_onset, cross_onset, low, half):
+        onset = low_onset
 
     onset = min(max(onset, t_all[0]), t_all[-1])
     return label, round(float(onset), 4)

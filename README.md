@@ -16,8 +16,11 @@ additive and scale-free:
 
 1. **Floor removal** — low readings logged while the machine is inactive
    form a tight cluster far below the active level (found by the largest
-   gap in the sorted log-values, accepted only when the cluster is tiny
-   in absolute terms; a smaller gap also splits when the low readings are
+   gap in the sorted log-values, searched over the whole range, not just
+   below the median — when floor readings are the majority the median
+   sits inside the floor cluster and a median-restricted search never
+   splits floor from active; accepted only when the cluster is tiny in
+   absolute terms; a smaller gap also splits when the low readings are
    interleaved with active ones through the whole series, i.e. the
    machine switching off and on — a step baseline is one early block and
    is never mistaken for floor). Isolated deep dips are dropped too.
@@ -29,22 +32,37 @@ additive and scale-free:
    14 days, is `insufficient_data`.
 4. **Shape** — robust equal-count time-bin medians (bins never straddle a
    gap over 7 days) give the baseline, peak, largest adjacent-bin jump
-   and end level. A peak that recovers is `spike_recovery`; a gradual
-   end-to-end rise is `sustained_rise`; a sharp jump that then stays flat
-   is `step_stable`; otherwise `no_change`.
+   and end level. A peak that recovers is `spike_recovery` (a short spike
+   the bins dilute is also caught by a 3-point median smoothed peak, with
+   a one-off guard: an elevation that recurs elsewhere at a comparable
+   height is a cycle or a recurring operating level, not a spike); a
+   gradual end-to-end rise is `sustained_rise`; a sharp jump that then
+   stays flat is `step_stable`; otherwise `no_change`. Step vs rise is
+   decided by the early climb — how much of the departure is already
+   there a fortnight after the onset (a step has reached its plateau, a
+   rise is still climbing) — not by the bin jump, which a jump split
+   across two bins understates and a rise concentrated in few bins
+   overstates. A level already reached before the onset is a recurring
+   operating level, not a new change.
 5. **Onset** — a half-height crossing of a 3-point median smoothed
    series, requiring the level to stay up afterwards (kills restart
-   transients). For a gradual rise the onset comes from a segmented
-   least-squares fit (flat, then linear, continuous at the break),
-   chosen over the crossing only when the level genuinely rose between
-   the fit kink and the crossing — the fit alone sits early on an
-   accelerating rise, the crossing alone fires late on a slow or
-   two-stage rise.
+   transients), refined back to a low-threshold crossing when the stretch
+   between the two crossings climbs steadily (a ramp reaches a quarter of
+   its height well before the half-height point). For a gradual rise the
+   onset comes from a segmented least-squares fit (flat, then linear,
+   continuous at the break), chosen over the crossing only when the
+   readings between the kink and the crossing genuinely climb — the
+   local least-squares rise, which stays right for a two-stage rise
+   (whose global fit slope is diluted by the plateau) and stays ~0 when
+   the interval is flat (a steep rise whose kink wandered early). The
+   post-onset level is measured gap-aware: a fortnight cut short by a
+   long inactive gap falls back to the next 7 readings, so the level
+   measured is the departure, not the tiny pre-gap rise.
 6. **Rule C** — a departure seen only in the last 2–5 elevated readings,
    under 7 days before the end, is `insufficient_data`.
 
 No wall clock, no randomness, no network: two runs write byte-identical
-output. A 30,000-reading case runs in ~0.24 s (cap is 1.2 s).
+output. A 30,000-reading case runs in ~0.25 s (cap is 1.2 s).
 
 ## Run it
 
@@ -60,10 +78,13 @@ matching `*.out` file (`{"label": ..., "onset_time": ...}`).
 - 8/8 public dev examples pass the kit's reference checker
   (byte-identical labels; onsets: dev-1 42.0869 exact, dev-4 72.965,
   dev-6 50.9925 exact, dev-7 38.7081).
-- 15/15 synthetic cases pass: slow linear rise, two-stage rise, small
-  step (baseline 0.12), rule A/B/C, short spike, step across a 30-day
-  gap, restart transient, lone glitch, drift-only no-change, 4-reading
-  input, malformed inputs, and a 30,000-reading step.
+- v2 vs v1 on two 200-case synthetic sets (40 per label: sustained
+  rise incl. linear/accelerating/two-stage/slowing, step incl.
+  abrupt/ramp/across-a-gap, spike, no-change incl. recurring levels
+  and weekly cycles, insufficient-data rules A/B/C; floor, glitches,
+  long gaps, correlated noise): set A 137/200 vs v1 115/200, fresh
+  set B (never used for tuning) 141/200 vs v1 115/200. Determinism:
+  two full passes over 200 cases byte-identical.
 
 ---
 
